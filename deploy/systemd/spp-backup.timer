@@ -1,0 +1,15 @@
+# systemd USER timer: start spp-backup.service at 02:40 Central each day.
+# 02:40 is away from the 00:00 deploy and the Sunday 03:10 log cleanup.
+# See DEPLOY_VPS.md, step 13.
+[Unit]
+Description=SPP data pipeline: nightly database backup at 02:40 America/Chicago
+
+[Timer]
+OnCalendar=*-*-* 02:40:00 America/Chicago
+# A missed backup (VPS off) runs at the next boot.
+Persistent=true
+RandomizedDelaySec=60
+Unit=spp-backup.service
+
+[Install]
+WantedBy=timers.target

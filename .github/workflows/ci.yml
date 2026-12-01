@@ -77,3 +77,5 @@ jobs:
         run: shellcheck deploy/vps/*.sh
       - name: deploy.sh scenarios (stub astro/docker/curl, fake origin)
         run: deploy/vps/test_deploy.sh
+      - name: backup.sh scenarios (stub pg_dump/rclone/age/curl)
+        run: deploy/vps/test_backup.sh

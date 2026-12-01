@@ -767,27 +767,173 @@ logs and old metadata rows each week. Add these lines with `crontab -e` (as
 
 ### Back up the database
 
-Make a password file, so `pg_dump` does not ask for the password:
+`deploy/vps/backup.sh` dumps the database each night at 02:40 Central and
+uploads the dump to a Cloudflare R2 bucket. A backup that is only on the VPS
+does not protect you if you lose the VPS. The script:
+
+1. Runs `pg_dump -Fc` (one consistent snapshot of all tables) into `~/backups`.
+2. Checks that the dump is readable (`pg_restore --list`).
+3. Optional: encrypts the dump with [age](https://github.com/FiloSottile/age).
+4. Uploads it to `spp/daily/` with a `.sha256` file and checks the size in R2.
+   On Sunday it also copies it to `spp/weekly/`, and on the first day of the
+   month to `spp/monthly/`.
+5. Deletes local dumps older than 3 days.
+
+The script never deletes anything in R2. R2 lifecycle rules delete the old
+backups.
+
+#### One-time setup in Cloudflare
+
+1. **R2 → Create bucket.** Name: `spp-backups`. Do not make it public.
+2. In the bucket, **Settings → Object lifecycle rules**. Add three rules:
+
+   | Prefix | Delete objects after |
+   |---|---|
+   | `spp/daily/` | 14 days |
+   | `spp/weekly/` | 63 days |
+   | `spp/monthly/` | 400 days |
+
+3. Recommended: in the bucket, **Settings → Bucket lock rules**. Add a rule
+   with a retention of 7 days for each of the prefixes `spp/daily/`,
+   `spp/weekly/` and `spp/monthly/` (not `spp/`: `--check` overwrites
+   `spp/check/last-check.txt`). R2 then refuses to delete
+   or overwrite a backup younger than 7 days, even with a valid key. The
+   R2 key on the VPS can delete objects, so without this rule an attacker on
+   the VPS can delete the backups too. Keep the lock shorter than the
+   lifecycle rules.
+4. **R2 → Manage API tokens → Create API token.** Permission: **Object Read
+   & Write**. Apply it to the `spp-backups` bucket only. Copy the **Access Key
+   ID**, the **Secret Access Key** and your **account ID** (in the S3 endpoint
+   `https://<account id>.r2.cloudflarestorage.com`). Cloudflare shows the
+   secret one time.
+
+#### Optional: encryption key (on your computer, not on the VPS)
 
 ```bash
-echo "localhost:5432:spp:spp:<password>" > ~/.pgpass && chmod 600 ~/.pgpass
-mkdir -p ~/backups
+brew install age            # or: sudo apt-get install age
+age-keygen -o spp-backup.key
 ```
 
-Add a nightly backup with `crontab -e`:
+The command shows the public key (`age1…`). Put it in `backup.env` (next
+step). Keep `spp-backup.key` in your password manager, not on the VPS: then a
+person who gets into the VPS cannot read the backups in R2. If you lose the
+key, you cannot restore the encrypted backups.
 
-```
-# 02:40 each night: dump the database; keep 14 days
-40 2 * * *  pg_dump -h localhost -U spp -Fc -f $HOME/backups/spp_$(date +\%F).dump spp && find $HOME/backups -name 'spp_*.dump' -mtime +14 -delete
-```
+#### One-time setup on the VPS (as `spp`)
 
-Copy the backups to a different location (for example object storage). A
-backup on the same VPS does not protect you if you lose the VPS.
+1. Install the tools:
 
-To restore into an empty database:
+   ```bash
+   sudo apt-get install -y rclone age
+   ```
+
+2. Make a password file, so `pg_dump` does not ask for the password:
+
+   ```bash
+   echo "localhost:5432:spp:spp:<password>" > ~/.pgpass && chmod 600 ~/.pgpass
+   ```
+
+3. Put the settings in `~/.config/spp-backup/backup.env`:
+
+   ```bash
+   mkdir -p ~/.config/spp-backup && chmod 700 ~/.config/spp-backup
+   ( umask 077; nano ~/.config/spp-backup/backup.env )
+   ```
+
+   ```
+   R2_ACCOUNT_ID=<account id>
+   R2_ACCESS_KEY_ID=<access key id>
+   R2_SECRET_ACCESS_KEY=<secret access key>
+   R2_BUCKET=spp-backups
+   BACKUP_AGE_RECIPIENT=age1...
+   ```
+
+   The file is not run as shell code. Optional settings:
+
+   | Setting | Default | Use |
+   |---|---|---|
+   | `BACKUP_AGE_RECIPIENT` | empty (no encryption) | age public key |
+   | `BACKUP_PG_DSN` | `postgresql://spp@localhost:5432/spp` | Database to dump. Keep the password in `~/.pgpass`, not here. |
+   | `BACKUP_PREFIX` | `spp` | Folder in the bucket |
+   | `BACKUP_LOCAL_DIR` | `~/backups` | Local copies |
+   | `BACKUP_LOCAL_KEEP_DAYS` | `3` | Days to keep the local copies |
+   | `BACKUP_WEEKLY_DAY` | `7` | Day for the weekly copy (1 = Monday, 7 = Sunday) |
+   | `BACKUP_HEALTHCHECK_URL` | empty | A [healthchecks.io](https://healthchecks.io) ping URL. The script pings it after each backup, and `<url>/fail` when the backup fails. Set the check to "daily, grace 2 hours": then you get an email when no backup arrives. |
+
+4. Check the settings. This connects to the database and writes a small test
+   file to `spp/check/` in the bucket. It does not make a backup:
+
+   ```bash
+   cd ~/spp_data_pipeline
+   deploy/vps/backup.sh --check     # last line: check: all OK
+   ```
+
+5. Install the timer and make the first backup:
+
+   ```bash
+   cp deploy/systemd/spp-backup.service deploy/systemd/spp-backup.timer ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now spp-backup.timer
+   systemctl --user start spp-backup.service            # first backup now
+   tail -n 1 ~/.local/state/spp-backup/history.tsv      # ok  spp/daily/spp_<date>.dump ...
+   systemctl --user list-timers spp-backup.timer        # NEXT: 02:40 Central
+   ```
+
+   Linger must be on (step 9), or the timer does not run when you are not
+   logged in. If you added the old `pg_dump` line to `crontab -e`, remove it.
+
+#### Read the result
+
+| Command | Shows |
+|---|---|
+| `tail -n 5 ~/.local/state/spp-backup/history.tsv` | One line per run: result, object, size |
+| `journalctl --user -u spp-backup.service -n 50 --no-pager` | Log of the last run |
+| `deploy/vps/backup.sh --list` | The backups in R2 |
+| `systemctl --user --failed` | `spp-backup.service` when the last backup failed |
+
+#### Restore
+
+1. Find the backup and download it. `--fetch` puts it in
+   `~/backups/restore/` and checks its sha256:
+
+   ```bash
+   cd ~/spp_data_pipeline
+   deploy/vps/backup.sh --list
+   deploy/vps/backup.sh --fetch daily/spp_<date>_<time>.dump.age
+   ```
+
+   For the last 3 days, a local copy is also in `~/backups` (not encrypted).
+
+2. If the file ends in `.age`, decrypt it (if not, use the downloaded file
+   in step 3). Copy the key to the VPS for this
+   step only, then delete it:
+
+   ```bash
+   age -d -i spp-backup.key -o ~/backups/restore/spp.dump ~/backups/restore/spp_<date>_<time>.dump.age
+   rm spp-backup.key
+   ```
+
+3. Stop Airflow, so no task writes during the restore, then restore and start
+   it again:
+
+   ```bash
+   astro dev stop
+   pg_restore -h localhost -U spp -d spp --clean --if-exists --no-owner -j 4 ~/backups/restore/spp.dump
+   astro dev start --no-browser
+   ```
+
+   On a new VPS, do steps 1–8 first (the empty database from step 8 is fine;
+   `--clean` replaces it). Then copy `backup.env` to the new VPS for
+   `--fetch`.
+
+Test a restore each month into a scratch database. A backup that you have not
+restored is not a backup:
 
 ```bash
-pg_restore -h localhost -U spp -d spp --clean --if-exists ~/backups/spp_<date>.dump
+sudo -u postgres createdb -O spp spp_restore_test
+pg_restore -h localhost -U spp -d spp_restore_test --no-owner -j 4 ~/backups/restore/spp.dump
+psql -h localhost -U spp spp_restore_test -c "SELECT max(reading_timestamp) FROM mw_updates"
+sudo -u postgres dropdb spp_restore_test
 ```
 
 ## 14. Troubleshooting
@@ -803,7 +949,8 @@ pg_restore -h localhost -U spp -d spp --clean --if-exists ~/backups/spp_<date>.d
 | `quality.short` in the log for a daily feed | DST change day, or SPP published a short file | For past data, use `--no-strict` |
 | A setting in `.env` has no effect | Space before `=`, or no restart | Remove the space, then `astro dev restart` |
 | `SPP_DSN` is empty after `. ./.env` | The value contains `&` and has no quotes | Put the value in single quotes |
-| Disk is almost full | Airflow task logs, Docker images, backups | Step 13: clean the logs; `docker system prune`; move old backups |
+| Disk is almost full | Airflow task logs, Docker images, backups | Step 13: clean the logs; `docker system prune`; lower `BACKUP_LOCAL_KEEP_DAYS` |
+| The nightly backup failed | Database down, R2 key or bucket wrong, disk full | `tail -n 3 ~/.local/state/spp-backup/history.tsv`, then `deploy/vps/backup.sh --check` (step 13, "Back up the database") |
 | `git clone` or `git pull`: `Permission denied (publickey)` | The deploy key is not on GitHub, or the remote does not use `github-spp` | Do step 7.2 again. `git remote -v` must show `git@github-spp:akala47/spp_pipeline.git`. |
 | Tunnel to the UI: "connection reset" | The tunnel goes to a port where nothing listens (the Astro CLI does not use 8080), or the API server is not running yet | Step 9, "Open the Airflow UI": find the API server port with `astro dev ps` and tunnel to it |
 | `git clone` checks out the wrong branch | The default branch on GitHub is `dev` | Clone with `-b prod`, or run `git checkout prod` |

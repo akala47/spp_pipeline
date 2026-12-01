@@ -1,0 +1,29 @@
+# systemd USER unit: one nightly backup of the warehouse database to
+# Cloudflare R2. Started by spp-backup.timer. See DEPLOY_VPS.md, step 13.
+#
+#   cp deploy/systemd/spp-backup.service deploy/systemd/spp-backup.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now spp-backup.timer
+#
+# Run one backup now:
+#   systemctl --user start spp-backup.service
+# Log:
+#   journalctl --user -u spp-backup.service -n 100 --no-pager
+#   tail -n 20 ~/.local/state/spp-backup/history.tsv
+#
+# The script reads the R2 keys and the settings from
+# ~/.config/spp-backup/backup.env (chmod 600).
+[Unit]
+Description=SPP data pipeline: nightly database backup to Cloudflare R2
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/spp_data_pipeline
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/spp_data_pipeline/deploy/vps/backup.sh
+# Low priority: the Airflow tasks keep their CPU and disk time.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3h
