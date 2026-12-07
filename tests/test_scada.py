@@ -99,12 +99,14 @@ def test_scraper_codes_are_in_the_schema():
     import re
     from pathlib import Path
 
-    from spp.scada import beatrice, garden_city, sherburne_city
+    from spp.scada import (beatrice, garden_city, sherburne_city,
+                           sherburne_site)
 
     root = Path(__file__).resolve().parent.parent / "schema"
-    want = {beatrice.LOCATION, *garden_city.XPATHS, *sherburne_city.LOCATIONS}
+    want = {beatrice.LOCATION, *garden_city.XPATHS, *sherburne_city.LOCATIONS,
+            sherburne_site.LOCATION}
     assert want == {"BEATRICE", "GC_JAMESON", "GC_LEWIS", "GC_TOTAL",
-                    "SHERBURNE_CITY", "SHERBURNE_CITY_PEAK"}
+                    "SHERBURNE_CITY", "SHERBURNE_CITY_PEAK", "SHERBURNE_SITE"}
 
     def seeded(*files):
         text = "".join((root / f).read_text() for f in files)
@@ -114,7 +116,8 @@ def test_scraper_codes_are_in_the_schema():
     assert want <= seeded("patches/2026-11-06_scada_locations.sql",
                           "patches/2026-11-08_gc_total.sql",
                           "patches/2026-11-11_sherburne_city.sql",
-                          "patches/2026-11-16_sherburne_city_peak.sql")
+                          "patches/2026-11-16_sherburne_city_peak.sql",
+                          "patches/2026-12-06_sherburne_site.sql")
 
 
 # --------------------------------------------------------------------------- #
@@ -436,12 +439,14 @@ def test_garden_city_writes_its_own_rows(conn):
 
 @db_only
 def test_scraper_codes_are_registered(conn):
-    from spp.scada import beatrice, garden_city, sherburne_city
+    from spp.scada import (beatrice, garden_city, sherburne_city,
+                           sherburne_site)
 
     with conn.cursor() as cur:
         cur.execute("SELECT location FROM scada_locations")
         codes = {r[0] for r in cur.fetchall()}
-    assert {beatrice.LOCATION, *garden_city.XPATHS, *sherburne_city.LOCATIONS} <= codes
+    assert {beatrice.LOCATION, *garden_city.XPATHS, *sherburne_city.LOCATIONS,
+            sherburne_site.LOCATION} <= codes
 
 
 @db_only
@@ -813,3 +818,127 @@ def test_sherburne_writer_keeps_readings_when_the_database_is_down(monkeypatch, 
     w.add(r2)
     assert calls[-1] == [r1, r2] and w.pending == []
     assert len((tmp_path / "mw.log").read_text().splitlines()) == 2
+
+
+# --------------------------------------------------------------------------- #
+# Sherburne site load: Voltus telemetry API (no network)
+# --------------------------------------------------------------------------- #
+def _voltus(points, meter="d0zw", extra_meters=()):
+    meters = [{"meter_id": meter, "telemetry": [
+        {"interval_seconds": 30, "timestamp": ts, "value": v, "units": "kw"}
+        for ts, v in points]}]
+    meters += [{"meter_id": m, "telemetry": [
+        {"interval_seconds": 30, "timestamp": ts, "value": v, "units": "kw"}
+        for ts, v in pts]} for m, pts in extra_meters]
+    return {"data": {"sites": [{"site_id": "8wn7n5g", "meters": meters}]}}
+
+
+def test_voltus_intervals_drop_nulls_and_filter_the_meter():
+    from datetime import timezone
+
+    from spp.scada.sherburne_site import parse_intervals
+
+    payload = _voltus([("2026-12-07T05:28:30Z", None),       # in progress
+                       ("2026-12-07T04:49:00Z", 3006.51),
+                       ("2026-12-07T04:49:30Z", 3015.11)],
+                      extra_meters=[("other", [("2026-12-07T04:49:00Z", 1000)])])
+    t = datetime(2026, 12, 7, 4, 49, tzinfo=timezone.utc)
+    assert parse_intervals(payload, meter="d0zw") == {
+        t: Decimal("3006.51"), t + timedelta(seconds=30): Decimal("3015.11")}
+    # Without a meter, the site's meters are summed per interval.
+    assert parse_intervals(payload)[t] == Decimal("4006.51")
+
+
+def test_voltus_rejects_other_units():
+    from spp.scada.sherburne_site import parse_intervals
+
+    payload = _voltus([("2026-12-07T04:49:00Z", 3.0)])
+    payload["data"]["sites"][0]["meters"][0]["telemetry"][0]["units"] = "mw"
+    with pytest.raises(ValueError, match="mw"):
+        parse_intervals(payload)
+
+
+def test_voltus_minute_readings():
+    from datetime import timezone
+
+    from spp.scada.sherburne_site import (LOCATION, parse_intervals,
+                                          to_minute_readings)
+
+    payload = _voltus([
+        ("2026-12-07T04:40:00Z", 2000),           # alone, but settled: kept
+        ("2026-12-07T04:49:00Z", 3006.51),        # 23:49 CST: mean 3010.81 kW
+        ("2026-12-07T04:49:30Z", 3015.11),
+        ("2026-12-07T04:50:00Z", 3000.00),        # half a recent minute: wait
+        ("2026-12-07T04:51:00Z", 999999),         # 1000 MW: over the ceiling
+        ("2026-12-07T04:51:30Z", 999999),
+    ])
+    now = datetime(2026, 12, 7, 4, 50, 40, tzinfo=timezone.utc)
+    got = to_minute_readings(parse_intervals(payload), now_utc=now, ceiling=50)
+    assert [(r.location, r.reading_timestamp, r.mw_reading, r.timestamp_id)
+            for r in got] == [
+        (LOCATION, datetime(2026, 12, 6, 22, 40), Decimal("2.000"), "20261206HB22MB40"),
+        (LOCATION, datetime(2026, 12, 6, 22, 49), Decimal("3.011"), "20261206HB22MB45"),
+    ]
+    # Five minutes later the lone 04:50 interval is written as it is.
+    later = to_minute_readings(parse_intervals(payload),
+                               now_utc=now + timedelta(minutes=5), ceiling=50)
+    assert datetime(2026, 12, 6, 22, 50) in {r.reading_timestamp for r in later}
+
+
+def test_voltus_request(monkeypatch):
+    from datetime import timezone
+
+    import spp.http
+    from spp.scada import sherburne_site as ss
+
+    seen = {}
+
+    class Resp:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return _voltus([("2026-12-07T04:48:00Z", 3000),
+                            ("2026-12-07T04:48:30Z", 3002)])
+
+    class Session:
+        def get(self, url, **kw):
+            seen.update(url=url, **kw)
+            return Resp()
+
+    monkeypatch.setattr(spp.http, "session", lambda: Session())
+    monkeypatch.setenv("VOLTUS_API_KEY", "k")
+    monkeypatch.setenv("VOLTUS_METER_ID", "d0zw")
+    monkeypatch.delenv("VOLTUS_SITE_ID", raising=False)
+    monkeypatch.setenv("VOLTUS_LOOKBACK_MINUTES", "30")
+    now = datetime(2026, 12, 7, 4, 50, 5, tzinfo=timezone.utc)
+    got = ss.pull(now)
+    assert seen["url"] == ss.TELEMETRY_URL
+    assert seen["headers"] == {"X-Voltus-API-Key": "k"}
+    assert seen["params"] == {"start_time": "2026-12-07T04:20:05Z",
+                              "end_time": "2026-12-07T04:50:05Z",
+                              "site_id": "8wn7n5g"}
+    assert [(r.reading_timestamp, r.mw_reading) for r in got] == [
+        (datetime(2026, 12, 6, 22, 48), Decimal("3.001"))]
+
+
+def test_voltus_run_needs_its_settings_and_data(monkeypatch):
+    from spp.config import MissingConfiguration
+    from spp.scada import sherburne_site as ss
+
+    monkeypatch.delenv("VOLTUS_API_KEY", raising=False)
+    monkeypatch.setenv("SPP_DSN", "postgresql://x")
+    with pytest.raises(MissingConfiguration, match="VOLTUS_API_KEY"):
+        ss.run_once()
+    monkeypatch.setenv("VOLTUS_API_KEY", "k")
+    monkeypatch.setattr(ss, "pull", lambda: [])
+    with pytest.raises(RuntimeError, match="no Sherburne site load"):
+        ss.run_once()
+    r = Reading("SHERBURNE_SITE", datetime(2026, 12, 6, 22, 48), Decimal("3.001"))
+    monkeypatch.setattr(ss, "pull", lambda: [r])
+    monkeypatch.setattr(ss, "record_all", lambda readings: len(readings))
+    assert ss.run_once() == {"location": "SHERBURNE_SITE", "readings": 1,
+                             "inserted": 1,
+                             "latest_reading_timestamp": "2026-12-06T22:48:00",
+                             "latest_mw": "3.001"}
+

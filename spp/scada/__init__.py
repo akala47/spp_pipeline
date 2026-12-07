@@ -6,7 +6,8 @@ scripts; only the transform and load (spp.scada.common) are new.
 
     timestamp_id       spine id of the 5-minute interval the reading falls in
     location           'BEATRICE' | 'GC_JAMESON' | 'GC_LEWIS' | 'GC_TOTAL' |
-                       'SHERBURNE_CITY' | 'SHERBURNE_CITY_PEAK'
+                       'SHERBURNE_CITY' | 'SHERBURNE_CITY_PEAK' |
+                       'SHERBURNE_SITE'
     reading_timestamp  Central wall-clock time the reading was taken
     mw_reading         MW, rounded half-up to 3 decimals
 
@@ -16,6 +17,7 @@ A reading taken every minute gives about 5 rows per timestamp_id.
     spp.scada.beatrice     one scrape per run (Airflow DAG `scada_beatrice`)
     spp.scada.garden_city  standalone script (VPN device)
     spp.scada.sherburne_city  standalone script: one login, 15 readings
+    spp.scada.sherburne_site  Voltus API pull, one per minute (no browser)
     spp.scada.garden_city  standalone loop on the VPN-connected device
     spp.scada.import_legacy  load a CSV dump of the old mw_updates table
 
