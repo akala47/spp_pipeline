@@ -3,6 +3,8 @@
 scada_beatrice   Beatrice city load, scraped once a minute (below).
 scada_sherburne  Sherburne city load: one login every 15 minutes, then a
                  reading of "Demand now" each minute (see the DAG's own doc).
+scada_sherburne_site  Sherburne site load (ValueHash, Classic St) from the
+                 Voltus API each minute; no browser (see the DAG's own doc).
 
 Each run starts headless Chrome, logs in to the Beatrice HMI, reads the MW
 value from the one-line diagram and writes one row to `mw_updates` under the
@@ -105,3 +107,49 @@ def scada_sherburne():
 
 
 scada_sherburne()
+
+
+SHERBURNE_SITE_DOC = """Sherburne site load (SHERBURNE_SITE): ValueHash, Classic St,
+Voltus site 8wn7n5g / meter d0zw, every minute.
+
+Each run is spp/scada/sherburne_site.py: one GET to the Voltus telemetry API
+(VOLTUS_API_KEY) for the last VOLTUS_LOOKBACK_MINUTES (default 60). Voltus
+reports kW in 30-second intervals; each Central-wall-clock minute becomes one
+`mw_updates` row, the mean of its intervals in MW (kW / 1000, 3 dp), with
+reading_timestamp at the start of the minute.
+
+A minute is written once both its intervals are in (or after 5 minutes with
+what there is). Re-reading the window each run fills in late data and missed
+runs; rows already stored are left alone. A run is red when the API fails or
+returns nothing for the whole window.
+"""
+
+
+@dag(
+    dag_id="scada_sherburne_site",
+    description="Sherburne site load (Voltus kW -> MW), every minute",
+    schedule="* * * * *",
+    start_date=pendulum.datetime(2026, 1, 1, tz=CENTRAL),
+    catchup=False,
+    max_active_runs=1,
+    default_args={
+        "owner": "data-eng",
+        # The next run re-reads the last hour, so one quick retry is enough.
+        "retries": 1,
+        "retry_delay": pendulum.duration(seconds=10),
+        "execution_timeout": pendulum.duration(seconds=45),
+    },
+    tags=["scada", "mw", "voltus"],
+    doc_md=SHERBURNE_SITE_DOC,
+)
+def scada_sherburne_site():
+    @task(task_id="pull")
+    def pull():
+        from spp.scada.sherburne_site import run_once
+
+        return run_once()
+
+    pull()
+
+
+scada_sherburne_site()

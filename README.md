@@ -493,12 +493,16 @@ it, so a scraper with a wrong code fails on its first write
 | `GC_LEWIS` | Garden City | Lewis |
 | `GC_TOTAL` | Garden City | Total load, as the HMI shows it |
 | `SHERBURNE_CITY` | Sherburne | City load ("Demand now"), from the standalone `spp/scada/sherburne_city.py` |
+| `SHERBURNE_CITY_PEAK` | Sherburne | Town monthly peak, from `spp/scada/sherburne_city.py` |
+| `SHERBURNE_SITE` | Sherburne | ValueHash Classic St site load (Voltus meter `d0zw`), from `spp/scada/sherburne_site.py` |
 
 To add a meter, add a row in `01_schema.sql` and a patch in `schema/patches/`
 for the databases that exist. A database built before 2026-11-06 needs
 `schema/patches/2026-11-06_scada_locations.sql` and then
 `schema/patches/2026-11-08_gc_total.sql`, then
-`schema/patches/2026-11-11_sherburne_city.sql` (all safe to run again).
+`schema/patches/2026-11-11_sherburne_city.sql`,
+`schema/patches/2026-11-16_sherburne_city_peak.sql` and
+`schema/patches/2026-12-06_sherburne_site.sql` (all safe to run again).
 
 **Extract, transform, load.** The extract (scrape) code in
 `spp/scada/beatrice.py` is a copy of the old `beatrice_mw.py`: the same
@@ -554,10 +558,24 @@ python -m spp.scada.sherburne_city --once --dry-run   # log in, one reading, pri
 python -m spp.scada.sherburne_city --cycle --reads 3  # three readings, written
 ```
 
+**Sherburne site load** (ValueHash, Classic St) runs on the VPS, in Airflow:
+DAG `scada_sherburne_site`, each minute. No browser: it calls the Voltus
+telemetry API (`VOLTUS_API_KEY`, site `8wn7n5g`, meter `d0zw`), which gives
+kW in 30-second intervals. Each minute becomes one `SHERBURNE_SITE` row: the
+mean of its intervals in MW, stamped at the start of the minute. Every run
+re-reads the last hour, so late data and missed runs fill in by themselves
+(stored rows are not changed).
+
+```bash
+python -m spp.scada.sherburne_site --dry-run   # print the last hour, per minute
+python -m spp.scada.sherburne_site             # write it to mw_updates
+```
+
 Each scraper stops before Chrome starts if a setting is missing. Beatrice
 needs `BEATRICE_USER`, `BEATRICE_PWD`, `BEATRICE_LOGIN_URL` and
 `BEATRICE_SVG_URL`. Garden City needs `GC_SVG_LINK`. Sherburne needs
-`SC_LOGIN_LINK`, `SC_USER` and `SC_PWD`. All need `SPP_DSN`, except with
+`SC_LOGIN_LINK`, `SC_USER` and `SC_PWD`; the Sherburne site load needs
+`VOLTUS_API_KEY`. All need `SPP_DSN`, except with
 `--dry-run`.
 
 **Garden City** runs on the device that has the site VPN, as a standalone
