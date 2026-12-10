@@ -117,8 +117,8 @@ METERS = {
 XPATHS = {
     "email":    '//*[@id="email"]',
     "password": '//*[@id="password"]',
-    "demand":   '/html/body/div/div[1]/main/div[3]/section[1]/p[1]/span[1]',
-    "peak":     '/html/body/div/div[1]/main/div[3]/section[2]/p[1]/span[1]',
+    "demand":   '/html/body/div/div[1]/main/div[4]/section[1]/p[1]/span[1]',
+    "peak":     '/html/body/div/div[1]/main/div[4]/section[2]/p[1]/span[1]',
 }
 
 # Waits that retry while the page is still drawing.
