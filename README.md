@@ -44,7 +44,8 @@ schema/         01_schema.sql   tables, functions, indexes
 config/         groups.json: named node and zone groups
 dags/           Airflow DAGs: spp_realtime.py, spp_daily.py, scada.py
 scripts/        backfill.sh: load a calendar range, one month at a time
-deploy/         launchd unit (Garden City device), systemd unit (VPS)
+deploy/         launchd unit (Garden City device), systemd unit (VPS),
+                pgbouncer/ (connection pooler for applications)
 tests/          offline tests and database tests
 docker-compose.override.yml   Astro: host.docker.internal and /dev/shm on Linux
 .env.example    all settings, with comments
@@ -416,6 +417,9 @@ Thus, do the steps in this order:
    the patch rewrites each row.
 
 ## Querying
+
+Applications on the VPS database connect through PgBouncer (port 6432) with
+their own read-only login. Refer to [`DEPLOY_VPS.md`](DEPLOY_VPS.md), step 17.
 
 Query the fact tables by `timestamp_id`.
 

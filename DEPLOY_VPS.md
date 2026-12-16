@@ -34,6 +34,7 @@ For the VPS size, refer to README → [VPS configuration](README.md#vps-configur
 14. [Troubleshooting](#14-troubleshooting)
 15. [Branches, CI and the nightly deploy](#15-branches-ci-and-the-nightly-deploy)
 16. [Serve the Airflow UI at https://etl.jmdajmda.com](#16-serve-the-airflow-ui-at-httpsetljmdajmdacom)
+17. [Connect applications through PgBouncer](#17-connect-applications-through-pgbouncer)
 
 ---
 
@@ -791,6 +792,11 @@ To restore into an empty database:
 pg_restore -h localhost -U spp -d spp --clean --if-exists ~/backups/spp_<date>.dump
 ```
 
+If you use PgBouncer (step 17), two errors about the owner of schema
+`pgbouncer` are normal. Run `sudo deploy/pgbouncer/install.sh` after the
+restore to correct it. A dump does not contain logins: on a new VPS, also run
+`add-app.sh` again for each application.
+
 ## 14. Troubleshooting
 
 | Problem | Possible cause | Action |
@@ -1387,3 +1393,132 @@ page. Log in with the user from step 16.7.
 | `astro dev start` or `restart` fails: `error adding variable` (401 or 403) | An entry in `airflow_settings.yaml` is not empty | Empty it; set the value with `astro dev run variables set` |
 | `nc` in step 16.9 connects to port 8080 | `airflow.expose_port` is `true` | Step 16.4, then `astro dev restart` |
 | `astro dev bash`: `airflow users` is not a command | The image has no FAB provider | `grep providers-fab requirements.txt`, then `astro dev restart` |
+
+## 17. Connect applications through PgBouncer
+
+Applications that read the database (dashboards, reports, APIs) connect to
+**PgBouncer** on port 6432, not to Postgres. The pipeline, the SCADA devices
+and `pg_dump` continue to use port 5432. Do not put port 6432 in `SPP_DSN`:
+PgBouncer refuses the `spp` role.
+
+### Why
+
+Each open screen can hold a connection, so the number of connections is a
+product:
+
+```
+client connections = users x applications x connections per session
+50 users x 10 applications x 2 = 1,000
+```
+
+Postgres permits 100 connections, and each one is a process. PgBouncer holds
+the 1,000 client connections and runs their queries on a maximum of 24
+Postgres connections:
+
+| Setting (`deploy/pgbouncer/pgbouncer.ini`) | Value | Limits |
+|---|---|---|
+| `max_client_conn` | 2000 | Client connections, all applications together |
+| `default_pool_size` | 8 | Postgres connections for one application |
+| `max_db_connections` | 24 | Postgres connections, all applications together |
+| `query_wait_timeout` | 15 s | Wait for a free connection; then the client gets an error |
+| `statement_timeout` (on each login) | 30 s | One query |
+
+In the test (`deploy/pgbouncer/test_install.sh`), 10 applications with 100
+TLS clients each used 24 Postgres connections and approximately 30 MB of
+memory in PgBouncer.
+
+> **PgBouncer limits connections, not work.** The number of queries also
+> increases with users x applications. If queries wait although no query is
+> slow (step 17.5), put a cache in the application: RT prices change only
+> every 5 minutes, so all users can share one result.
+
+### 17.1 Install
+
+```bash
+cd ~/spp_data_pipeline
+sudo deploy/pgbouncer/install.sh
+```
+
+The script installs the Ubuntu package, makes the read-only group `spp_read`,
+copies the configuration and starts the service. It does not change Postgres
+settings or the firewall. You can run it again at any time.
+
+### 17.2 Make a login for each application
+
+```bash
+sudo deploy/pgbouncer/add-app.sh dashboard
+```
+
+The script prints the DSN one time. Use one login for each **application**,
+not for each user: each login has its own pool. The login can only read, and
+only tables of the pipeline.
+
+| Task | Command |
+|---|---|
+| New password | `sudo deploy/pgbouncer/add-app.sh dashboard --rotate` |
+| Longer queries for one application | `sudo -u postgres psql -c "ALTER ROLE app_reports SET statement_timeout = '2min'"`, then run `install.sh` again |
+| Remove an application | `sudo -u postgres psql -c "DROP ROLE app_dashboard"` |
+
+### 17.3 Open the firewall
+
+Port 6432 is closed until you open it. Open it only for the addresses that
+need it.
+
+```bash
+# applications in Docker containers on this VPS
+sudo ufw allow from 172.16.0.0/12 to any port 6432 proto tcp
+# an application server on another computer
+sudo ufw allow from <APP_SERVER_IP> to any port 6432 proto tcp
+```
+
+For another computer, also open the port in the firewall of the provider.
+PgBouncer accepts only TLS from outside the VPS. The certificate is the
+self-signed certificate of Ubuntu, so `sslmode=require` encrypts but does not
+prove the identity of the server.
+
+Do not open the port to all addresses for desktop users. Put an application
+server or an API between them and the database.
+
+### 17.4 Rules for the applications
+
+A connection goes back to the pool after each transaction. Thus:
+
+- Do not use `SET`, `LISTEN`, temporary tables or session advisory locks
+  outside a transaction. Inside a transaction, use `SET LOCAL`.
+- Keep transactions short. PgBouncer closes one that is idle for 30 s.
+- Prepared statements of the driver work. SQL `PREPARE` does not.
+- Keep the pool in the application small (1 or 2 for each process).
+- On the error `query_wait_timeout`, wait before you try again.
+
+### 17.5 Monitor
+
+```bash
+sudo -u postgres psql -h /var/run/postgresql -p 6432 -U pgbouncer pgbouncer -c 'SHOW POOLS'
+```
+
+| Column | Meaning |
+|---|---|
+| `cl_active` | Clients that are connected and do not wait |
+| `cl_waiting` | Clients that wait for a connection. Normal: 0 |
+| `maxwait` | Longest wait now, in seconds. Normal: 0 |
+| `sv_active` | Postgres connections that run a query |
+
+`SHOW STATS` gives queries and times. The log is
+`/var/log/postgresql/pgbouncer.log`.
+
+### 17.6 Change the limits
+
+Put changes for this VPS in `/etc/pgbouncer/local.ini`, then run `install.sh`
+again. Write only `key = value` lines, for example `max_client_conn = 4000`.
+
+- `max_client_conn`: increase it when the log shows `no more connections
+  allowed`. Above 9,900, also increase `LimitNOFILE` in
+  `deploy/pgbouncer/systemd-override.conf`.
+- `max_db_connections`: more connections do not make a busy CPU faster. Use
+  a maximum of approximately 30 on 4 vCPU, and 16 on 2 vCPU. Keep it
+  below Postgres `max_connections` (100) minus 30 for the pipeline, the
+  SCADA devices and administration.
+
+The nightly deploy (step 15) does not update PgBouncer. When
+`deploy/pgbouncer/` changes, run `install.sh` again. It restarts PgBouncer, and
+the applications must connect again.

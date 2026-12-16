@@ -1,0 +1,24 @@
+# Test of deploy/pgbouncer in an Ubuntu 24.04 container. Separate from ci.yml,
+# so that a problem with an apt mirror cannot stop the nightly deploy.
+name: PgBouncer
+
+on:
+  push:
+    branches: [dev, prod]
+    paths: ["deploy/pgbouncer/**", "schema/**", ".github/workflows/pgbouncer.yml"]
+  pull_request:
+    branches: [dev, prod]
+    paths: ["deploy/pgbouncer/**", "schema/**", ".github/workflows/pgbouncer.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck deploy/pgbouncer/*.sh
+      - run: deploy/pgbouncer/test_install.sh
