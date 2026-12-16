@@ -223,17 +223,22 @@ INSERT INTO scada_locations (location, site, meter, description) VALUES
     ('GC_JAMESON', 'Garden City', 'Jameson', 'Garden City, Jameson meter (old code GARDEN_CITY)'),
     ('GC_LEWIS',   'Garden City', 'Lewis',   'Garden City, Lewis meter'),
     ('GC_TOTAL',   'Garden City', 'Total',   'Garden City total load, as the HMI shows it'),
+    ('GC_CITY_LOAD', 'Garden City', 'City', 'Garden City city load (KMEA Glance)'),
+    ('GC_CITY_LOAD_LIMIT', 'Garden City', 'City limit', 'Garden City city load: absolute limit (KMEA Glance)'),
+    ('GC_CITY_LOAD_LIMIT_BUFFER', 'Garden City', 'City limit with buffer', 'Garden City city load: limit with a buffer (KMEA Glance)'),
     ('SHERBURNE_CITY',      'Sherburne', NULL,   'Sherburne city load (Demand now)'),
     ('SHERBURNE_CITY_PEAK', 'Sherburne', 'Peak', 'Sherburne town peak load'),
     ('SHERBURNE_SITE',      'Sherburne', 'd0zw', 'ValueHash Classic St site load (Voltus)');
 
--- MW UPDATES — SCADA site-load readings (Beatrice, Garden City Jameson,
--- Lewis and total, Sherburne city and site), about one per meter per minute. Written by spp/scada (not the SPP
+-- MW UPDATES — SCADA load readings (Beatrice, Garden City Jameson,
+-- Lewis, total and city, Sherburne city and site), about one per meter per minute. Written by spp/scada (not the SPP
 -- feed loader).
 --   timestamp_id       spine id of the 5-minute interval the reading falls in,
 --                      so ~5 readings share an id; enforced by the CHECK below
 --   location           a scada_locations code: 'BEATRICE' | 'GC_JAMESON' |
---                      'GC_LEWIS' | 'GC_TOTAL' | 'SHERBURNE_CITY' |
+--                      'GC_LEWIS' | 'GC_TOTAL' | 'GC_CITY_LOAD' |
+--                      'GC_CITY_LOAD_LIMIT' | 'GC_CITY_LOAD_LIMIT_BUFFER' |
+--                      'SHERBURNE_CITY' |
 --                      'SHERBURNE_CITY_PEAK' | 'SHERBURNE_SITE'
 --   reading_timestamp  Central wall-clock time the reading was taken
 --   mw_reading         MW, 3 decimals

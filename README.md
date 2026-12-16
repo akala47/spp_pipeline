@@ -492,6 +492,9 @@ it, so a scraper with a wrong code fails on its first write
 | `GC_JAMESON` | Garden City | Jameson. The old single-site scraper wrote these readings as `GARDEN_CITY`; `import_legacy` and the patch rename them. |
 | `GC_LEWIS` | Garden City | Lewis |
 | `GC_TOTAL` | Garden City | Total load, as the HMI shows it |
+| `GC_CITY_LOAD` | Garden City | City load (not the site load), from KMEA Glance, `spp/scada/garden_city_load.py` |
+| `GC_CITY_LOAD_LIMIT` | Garden City | Absolute limit of the city load (red on the display) |
+| `GC_CITY_LOAD_LIMIT_BUFFER` | Garden City | Limit with a buffer (yellow on the display) |
 | `SHERBURNE_CITY` | Sherburne | City load ("Demand now"), from the standalone `spp/scada/sherburne_city.py` |
 | `SHERBURNE_CITY_PEAK` | Sherburne | Town monthly peak, from `spp/scada/sherburne_city.py` |
 | `SHERBURNE_SITE` | Sherburne | ValueHash Classic St site load (Voltus meter `d0zw`), from `spp/scada/sherburne_site.py` |
@@ -501,8 +504,9 @@ for the databases that exist. A database built before 2026-11-06 needs
 `schema/patches/2026-11-06_scada_locations.sql` and then
 `schema/patches/2026-11-08_gc_total.sql`, then
 `schema/patches/2026-11-11_sherburne_city.sql`,
-`schema/patches/2026-11-16_sherburne_city_peak.sql` and
-`schema/patches/2026-12-06_sherburne_site.sql` (all safe to run again).
+`schema/patches/2026-11-16_sherburne_city_peak.sql`,
+`schema/patches/2026-12-06_sherburne_site.sql` and
+`schema/patches/2026-12-16_gc_city_load.sql` (all safe to run again).
 
 **Extract, transform, load.** The extract (scrape) code in
 `spp/scada/beatrice.py` is a copy of the old `beatrice_mw.py`: the same
@@ -571,14 +575,41 @@ python -m spp.scada.sherburne_site --dry-run   # print the last hour, per minute
 python -m spp.scada.sherburne_site             # write it to mw_updates
 ```
 
+**Garden City city load** (`GC_CITY_LOAD`) runs on the VPS, in Airflow: DAG
+`scada_garden_city_load`, every 15 minutes. Each run is one cycle, as for
+Sherburne: one login, then 15 readings, one a minute. It is not the site load below, and it
+does not need the VPN or a browser. It logs in to KMEA Glance, then reads the
+load, the limit (`GC_CITY_LOAD_LIMIT`) and the limit with a buffer
+(`GC_CITY_LOAD_LIMIT_BUFFER`) from the JSON service that the Glance display
+uses. The three rows have the same `reading_timestamp`, the time of the
+scrape. Glance updates a value only when it changes, so the same load can
+repeat for up to about an hour. A load that did not change for
+`GC_CITY_MAX_AGE_MINUTES` is not written.
+
+If Glance logs out during a run, or 3 readings in a row fail, the task logs in
+again (up to 3 times per run). Only one run is active at a time: when a run
+starts off the schedule, the scheduled run that comes due starts when it ends.
+
+The certificate of `glance.kmea.com` expired on 2026-05-26. The scraper
+accepts the expired date, for this host only, and still checks the issuer and
+the host name. When KMEA renews the certificate, set
+`GC_CITY_ALLOW_EXPIRED_CERT=0`.
+
+```bash
+python -m spp.scada.garden_city_load --dry-run   # one reading, print only
+python -m spp.scada.garden_city_load             # one reading, written
+python -m spp.scada.garden_city_load --reads 3   # one login, three readings, written
+```
+
 Each scraper stops before Chrome starts if a setting is missing. Beatrice
 needs `BEATRICE_USER`, `BEATRICE_PWD`, `BEATRICE_LOGIN_URL` and
 `BEATRICE_SVG_URL`. Garden City needs `GC_SVG_LINK`. Sherburne needs
 `SC_LOGIN_LINK`, `SC_USER` and `SC_PWD`; the Sherburne site load needs
-`VOLTUS_API_KEY`. All need `SPP_DSN`, except with
+`VOLTUS_API_KEY`, and the Garden City city load needs `GC_CITY_USER` and
+`GC_CITY_PWD`. All need `SPP_DSN`, except with
 `--dry-run`.
 
-**Garden City** runs on the device that has the site VPN, as a standalone
+**Garden City site load** runs on the device that has the site VPN, as a standalone
 loop. The loop is the same as in the old script:
 
 - It starts a new browser for each reading.
@@ -647,6 +678,12 @@ If you run it again, it skips the readings that are already in the table. Add
 | `GC_MW_CEIL` | `10` | Upper limit for the Jameson and Lewis values |
 | `GC_TOTAL_MW_CEIL` | `20` | Upper limit for the Garden City total |
 | `GC_TOTAL_TOLERANCE` | `0.1` | MW. Log `scada.total_mismatch` when the total differs from Jameson + Lewis by more |
+| `GC_CITY_USER`, `GC_CITY_PWD` | — | KMEA Glance login (Garden City city load) |
+| `GC_CITY_READS` | `15` | Garden City city load: readings for each login |
+| `GC_CITY_READ_INTERVAL` | `60` | Seconds between those readings |
+| `GC_CITY_MW_CEIL` | `100` | Highest value accepted for the city load and its limits (a sanity check, not the load limit) |
+| `GC_CITY_MAX_AGE_MINUTES` | `90` | Reject the city load if Glance did not update it for this long |
+| `GC_CITY_ALLOW_EXPIRED_CERT` | `1` | Accept the expired certificate of `glance.kmea.com`. Set `0` after KMEA renews it. |
 | `GC_PAGE_WAIT` | `30` | Seconds to wait for all three values on the load SVG page to show a number (they show a placeholder until the HMI sends live values) |
 
 After you change `.env`, run `astro dev restart`. Airflow reads changes to
