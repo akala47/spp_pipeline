@@ -99,14 +99,16 @@ def test_scraper_codes_are_in_the_schema():
     import re
     from pathlib import Path
 
-    from spp.scada import (beatrice, garden_city, sherburne_city,
-                           sherburne_site)
+    from spp.scada import (beatrice, garden_city, garden_city_load,
+                           sherburne_city, sherburne_site)
 
     root = Path(__file__).resolve().parent.parent / "schema"
     want = {beatrice.LOCATION, *garden_city.XPATHS, *sherburne_city.LOCATIONS,
-            sherburne_site.LOCATION}
+            sherburne_site.LOCATION, *garden_city_load.TAGS}
     assert want == {"BEATRICE", "GC_JAMESON", "GC_LEWIS", "GC_TOTAL",
-                    "SHERBURNE_CITY", "SHERBURNE_CITY_PEAK", "SHERBURNE_SITE"}
+                    "SHERBURNE_CITY", "SHERBURNE_CITY_PEAK", "SHERBURNE_SITE",
+                    "GC_CITY_LOAD", "GC_CITY_LOAD_LIMIT",
+                    "GC_CITY_LOAD_LIMIT_BUFFER"}
 
     def seeded(*files):
         text = "".join((root / f).read_text() for f in files)
@@ -117,7 +119,8 @@ def test_scraper_codes_are_in_the_schema():
                           "patches/2026-11-08_gc_total.sql",
                           "patches/2026-11-11_sherburne_city.sql",
                           "patches/2026-11-16_sherburne_city_peak.sql",
-                          "patches/2026-12-06_sherburne_site.sql")
+                          "patches/2026-12-06_sherburne_site.sql",
+                          "patches/2026-12-16_gc_city_load.sql")
 
 
 # --------------------------------------------------------------------------- #
@@ -439,14 +442,14 @@ def test_garden_city_writes_its_own_rows(conn):
 
 @db_only
 def test_scraper_codes_are_registered(conn):
-    from spp.scada import (beatrice, garden_city, sherburne_city,
-                           sherburne_site)
+    from spp.scada import (beatrice, garden_city, garden_city_load,
+                           sherburne_city, sherburne_site)
 
     with conn.cursor() as cur:
         cur.execute("SELECT location FROM scada_locations")
         codes = {r[0] for r in cur.fetchall()}
     assert {beatrice.LOCATION, *garden_city.XPATHS, *sherburne_city.LOCATIONS,
-            sherburne_site.LOCATION} <= codes
+            sherburne_site.LOCATION, *garden_city_load.TAGS} <= codes
 
 
 @db_only
@@ -942,3 +945,309 @@ def test_voltus_run_needs_its_settings_and_data(monkeypatch):
                              "latest_reading_timestamp": "2026-12-06T22:48:00",
                              "latest_mw": "3.001"}
 
+
+# --------------------------------------------------------------------------- #
+# Garden City city load: KMEA Glance (no network)
+# --------------------------------------------------------------------------- #
+CST_OFFSET_MS = -6 * 3600 * 1000
+
+
+LOAD_TAG = "Garden City Total Load"
+LIMIT_TAG = "Garden City Load Threshold"
+GLANCE_READ_AT = datetime(2026, 12, 16, 16, 1, 8, tzinfo=CENTRAL)
+
+
+def _glance(changes=(), *, epoch=CST_OFFSET_MS):
+    """GetData answer as the site gave it on 2026-12-16; `changes` is
+    {tag description: {field: value}}."""
+    load_ts = 1797436860000                 # 16:01:00 local, as epoch ms
+    limits_ts = load_ts - 15 * 86_400_000   # the limits change very seldom
+    tags = []
+    for desc, unit, value, ts in [
+            (LOAD_TAG, "MW", 49.8241577, load_ts),
+            ("GARDEN CITY LMP", "$", -11.9439, load_ts),
+            ("Garden City Total Load MX", "MX", 3.582, load_ts),
+            (LIMIT_TAG, "MW", 53.0, limits_ts),
+            ("Garden City Load Alert Threshold", "MW", 50.5, limits_ts),
+            ("GARDENCITY TOTAL LOAD - 24 HOURS", "MW", 48.951, load_ts)]:
+        f = {"unit": unit, "value": value, "ts": ts, "good": True,
+             **dict(changes).get(desc, {})}
+        tags.append({"attributes": {"desc": desc, "engUnits": f["unit"]},
+                     "tagValue": {"isGood": f["good"], "timeStamp": f["ts"],
+                                  "type": 3, "value": f["value"]}})
+    return {"hashcode": "A3507888", "userEpoch": epoch, "tags": tags}
+
+
+@pytest.fixture
+def glance_defaults(monkeypatch):
+    for name in ("GC_CITY_MW_CEIL", "GC_CITY_MAX_AGE_MINUTES"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_glance_readings(glance_defaults):
+    from spp.scada.garden_city_load import to_readings
+
+    readings, errors = to_readings(_glance(), read_at=GLANCE_READ_AT)
+    assert errors == {}
+    assert {r.location: r.mw_reading for r in readings} == {
+        "GC_CITY_LOAD": Decimal("49.824"),
+        "GC_CITY_LOAD_LIMIT": Decimal("53.000"),
+        "GC_CITY_LOAD_LIMIT_BUFFER": Decimal("50.500")}
+    # One read time for all three, though the limits were set weeks ago.
+    assert {r.reading_timestamp for r in readings} == {datetime(2026, 12, 16, 16, 1, 8)}
+    assert {r.timestamp_id for r in readings} == {"20261216HB16MB00"}
+
+
+def test_glance_load_may_stay_the_same_for_an_hour(glance_defaults):
+    from spp.scada.garden_city_load import to_readings
+
+    _, errors = to_readings(_glance(), read_at=GLANCE_READ_AT + timedelta(minutes=60))
+    assert errors == {}
+
+
+@pytest.mark.parametrize("change, error", [
+    ({"good": False}, ReadingUnavailable),
+    ({"value": None}, ReadingUnavailable),
+    ({"unit": "kW"}, ReadingRejected),
+    ({"value": -1.0}, ReadingRejected),
+    ({"value": 100.5}, ReadingRejected),
+    ({"ts": 1797436860000 - 91 * 60_000}, ReadingRejected),     # stopped
+    ({"ts": 1797436860000 + 60 * 60_000}, ReadingRejected),     # an hour ahead
+])
+def test_glance_bad_load_is_not_a_reading(glance_defaults, change, error):
+    from spp.scada.garden_city_load import to_readings
+
+    readings, errors = to_readings(_glance({LOAD_TAG: change}), read_at=GLANCE_READ_AT)
+    assert isinstance(errors["GC_CITY_LOAD"], error)
+    assert [r.location for r in readings] == ["GC_CITY_LOAD_LIMIT",
+                                              "GC_CITY_LOAD_LIMIT_BUFFER"]
+
+
+def test_glance_reading_needs_the_load_but_not_the_limits(glance_defaults, monkeypatch):
+    from datetime import timezone
+
+    from spp.scada import garden_city_load as gl
+
+    class Now(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return GLANCE_READ_AT.astimezone(timezone.utc)
+
+    monkeypatch.setattr(gl, "datetime", Now)
+    monkeypatch.setattr(gl, "check_logged_in", lambda s: None)
+    monkeypatch.setattr(gl, "fetch_data", lambda s: _glance({LIMIT_TAG: {"good": False}}))
+    assert [r.location for r in gl.read_once(None)] == ["GC_CITY_LOAD",
+                                                "GC_CITY_LOAD_LIMIT_BUFFER"]
+    monkeypatch.setattr(gl, "fetch_data", lambda s: _glance({LOAD_TAG: {"good": False}}))
+    with pytest.raises(ReadingUnavailable):
+        gl.read_once(None)
+
+
+LOGIN_PAGE = """<form method="post" action="./Login.aspx">
+<input type="hidden" name="__VIEWSTATE" value="a+b/c=" />
+<select name="M$C$ddlDomain"><option value="1;AD">AD</option>
+<option selected="selected" value="4;WEB">Glance Built-In</option></select>
+<input name="M$C$txtUsername" type="text" />
+<input name="M$C$txtPassword" type="password" />
+<input type="checkbox" name="M$C$chkRemember" />
+<input type="submit" name="M$C$btnLogin" value="Login" /></form>"""
+
+
+class _GlanceSession:
+    def __init__(self, after_login, login_page=LOGIN_PAGE):
+        from types import SimpleNamespace
+
+        self.after_login, self.login_page, self.posts = after_login, login_page, []
+        self.cookies = SimpleNamespace(clear=lambda: None)
+
+    def _resp(self, url, text=""):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(url=url, text=text, raise_for_status=lambda: None)
+
+    def get(self, url, **kw):
+        return self._resp("https://glance.kmea.com/Glance/Login.aspx?ReturnUrl=x",
+                          self.login_page)
+
+    def post(self, url, **kw):
+        self.posts.append((url, kw["data"]))
+        return self._resp(self.after_login)
+
+
+def test_glance_login_posts_the_form(monkeypatch):
+    from spp.scada import garden_city_load as gl
+
+    monkeypatch.setenv("GC_CITY_USER", "u")
+    monkeypatch.setenv("GC_CITY_PWD", "p")
+    s = _GlanceSession(gl.VIEWER_URL)
+    gl.login(s)
+    assert s.posts == [("https://glance.kmea.com/Glance/Login.aspx?ReturnUrl=x", {
+        "__VIEWSTATE": "a+b/c=", "M$C$ddlDomain": "4;WEB",
+        "M$C$txtUsername": "u", "M$C$txtPassword": "p", "M$C$btnLogin": "Login"})]
+
+
+def test_glance_login_failures(monkeypatch):
+    from spp.scada import garden_city_load as gl
+
+    monkeypatch.setenv("GC_CITY_USER", "u")
+    monkeypatch.setenv("GC_CITY_PWD", "wrong")
+    with pytest.raises(gl.LoginFailed, match="did not accept"):
+        gl.login(_GlanceSession("https://glance.kmea.com/Glance/Login.aspx"))
+    # A page that is not the login form never gets the password.
+    s = _GlanceSession(gl.VIEWER_URL, login_page="<h1>Maintenance</h1>")
+    with pytest.raises(gl.LoginFailed, match="not as expected"):
+        gl.login(s)
+    assert s.posts == []
+
+
+def test_glance_certificate_rule(monkeypatch):
+    """The expiry exception never turns off issuer or host name checks."""
+    import ssl
+
+    from spp.scada import garden_city_load as gl
+
+    for allow in (True, False):
+        ctx = gl.ssl_context(allow_expired=allow)
+        assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+        assert bool(ctx.verify_flags & 0x200000) is allow
+    monkeypatch.delenv("GC_CITY_ALLOW_EXPIRED_CERT", raising=False)
+    assert gl.allow_expired_cert()
+    monkeypatch.setenv("GC_CITY_ALLOW_EXPIRED_CERT", "0")
+    assert not gl.allow_expired_cert()
+
+
+def _glance_cycle(monkeypatch, *, logout_after=None, bad_reads=(), login_error=None):
+    """run_cycle() against a fake Glance and a fake clock.
+
+    logout_after: Glance logs out after that many readings on each login.
+    bad_reads: numbers (from 0) of the attempts that fail.
+    """
+    from types import SimpleNamespace
+
+    from spp.scada import garden_city_load as gl
+
+    for name in ("GC_CITY_READS", "GC_CITY_READ_INTERVAL"):
+        monkeypatch.delenv(name, raising=False)
+    st = SimpleNamespace(gl=gl, clock=1000.0, logins=0, attempts=0, since=0, at=[])
+    monkeypatch.setattr(gl.time, "monotonic", lambda: st.clock)
+    monkeypatch.setattr(gl.time, "sleep",
+                        lambda s: setattr(st, "clock", st.clock + s))
+
+    def login(s):
+        if login_error and st.logins >= login_error[0]:
+            raise login_error[1]
+        st.logins += 1
+        st.since = 0
+
+    def check_logged_in(s):
+        if logout_after is not None and st.since >= logout_after:
+            raise gl.LoggedOut("login page shown")
+
+    def fetch_data(s):
+        st.attempts += 1
+        if st.attempts - 1 in bad_reads:
+            raise gl.requests.ConnectionError("reset")
+        st.since += 1
+        st.at.append(st.clock - 1000.0)
+        return {}
+
+    monkeypatch.setattr(gl, "login", login)
+    monkeypatch.setattr(gl, "check_logged_in", check_logged_in)
+    monkeypatch.setattr(gl, "fetch_data", fetch_data)
+    monkeypatch.setattr(gl, "to_readings", lambda payload, read_at: (
+        [gl.Reading(loc, datetime(2026, 12, 16, 16, 1), Decimal("50"))
+         for loc in gl.TAGS], {}))
+    return st
+
+
+def test_glance_cycle_is_one_login_and_a_reading_each_minute(monkeypatch):
+    st = _glance_cycle(monkeypatch)
+    limit = st.gl.SCHEDULED_CYCLE_SECONDS
+    assert st.gl.run_cycle(st.gl.Writer(dry_run=True), max_seconds=limit) == 15
+    assert st.logins == 1
+    assert st.at == [60.0 * i for i in range(15)]
+    assert st.clock - 1000.0 < 15 * 60          # over before the next run is due
+
+
+def test_glance_cycle_stops_before_the_next_run(monkeypatch):
+    st = _glance_cycle(monkeypatch)
+    assert st.gl.run_cycle(st.gl.Writer(dry_run=True), max_seconds=150) == 3
+
+
+def test_glance_cycle_logs_in_again_after_a_logout(monkeypatch):
+    st = _glance_cycle(monkeypatch, logout_after=2)
+    assert st.gl.run_cycle(st.gl.Writer(dry_run=True), reads=4) == 4
+    assert st.logins == 2 and st.at == [0.0, 60.0, 120.0, 180.0]    # none lost
+
+
+def test_glance_cycle_gives_up_after_max_relogins(monkeypatch):
+    st = _glance_cycle(monkeypatch, logout_after=1)
+    assert st.gl.run_cycle(st.gl.Writer(dry_run=True)) == 1 + st.gl.MAX_RELOGINS
+    assert st.logins == 1 + st.gl.MAX_RELOGINS
+
+
+def test_glance_cycle_skips_one_bad_reading_and_relogs_after_three(monkeypatch):
+    st = _glance_cycle(monkeypatch, bad_reads={1})
+    assert st.gl.run_cycle(st.gl.Writer(dry_run=True), reads=4) == 3
+    assert st.logins == 1
+    st = _glance_cycle(monkeypatch, bad_reads={0, 1, 2})
+    assert st.gl.run_cycle(st.gl.Writer(dry_run=True), reads=4) == 2
+    assert st.logins == 2 and st.at == [120.0, 180.0]
+
+
+def test_glance_cycle_fails_without_a_login_or_a_reading(monkeypatch):
+    st = _glance_cycle(monkeypatch)
+    st = _glance_cycle(monkeypatch, login_error=(0, st.gl.LoginFailed("no")))
+    with pytest.raises(st.gl.LoginFailed):
+        st.gl.run_cycle(st.gl.Writer(dry_run=True))
+    st = _glance_cycle(monkeypatch, bad_reads=range(100))
+    with pytest.raises(ReadingUnavailable, match="no reading"):
+        st.gl.run_cycle(st.gl.Writer(dry_run=True))
+
+
+def test_glance_logged_out_session_is_found(monkeypatch):
+    """The display page leads to the login page when the session has ended."""
+    from spp.scada import garden_city_load as gl
+
+    with pytest.raises(gl.LoggedOut):
+        gl.check_logged_in(_GlanceSession(gl.VIEWER_URL))   # GET -> Login.aspx
+    s = _GlanceSession(gl.VIEWER_URL)
+    s.get = lambda url, **kw: s._resp(gl.VIEWER_URL)
+    gl.check_logged_in(s)
+
+
+def test_glance_scheduled_cycle_keeps_readings_when_the_database_is_down(monkeypatch):
+    st = _glance_cycle(monkeypatch)
+    gl = st.gl
+    for name in ("GC_CITY_USER", "GC_CITY_PWD", "SPP_DSN"):
+        monkeypatch.setenv(name, "x")
+    monkeypatch.setenv("GC_CITY_READS", "2")
+    sent = []
+
+    def record_all(readings):
+        sent.append(len(readings))
+        if len(sent) == 1:
+            raise OSError("timed out")
+        return len(readings)
+
+    monkeypatch.setattr(gl, "record_all", record_all)
+    assert gl.run_scheduled_cycle() == {"locations": list(gl.TAGS), "readings": 2}
+    assert sent == [3, 6]                       # the first three were sent again
+
+    def down(readings):
+        raise OSError("timed out")
+
+    monkeypatch.setattr(gl, "record_all", down)
+    with pytest.raises(RuntimeError, match="6 reading"):
+        gl.run_scheduled_cycle()
+
+
+def test_glance_run_needs_its_settings(monkeypatch):
+    from spp.config import MissingConfiguration
+    from spp.scada import garden_city_load as gl
+
+    monkeypatch.delenv("GC_CITY_USER", raising=False)
+    monkeypatch.delenv("GC_CITY_PWD", raising=False)
+    monkeypatch.setenv("SPP_DSN", "postgresql://x")
+    with pytest.raises(MissingConfiguration, match="GC_CITY_USER"):
+        gl.run_scheduled_cycle()

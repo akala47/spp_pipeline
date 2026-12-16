@@ -5,12 +5,15 @@ scada_sherburne  Sherburne city load: one login every 15 minutes, then a
                  reading of "Demand now" each minute (see the DAG's own doc).
 scada_sherburne_site  Sherburne site load (ValueHash, Classic St) from the
                  Voltus API each minute; no browser (see the DAG's own doc).
+scada_garden_city_load  Garden City CITY load and limits from KMEA Glance: one
+                 login every 15 minutes, then a reading each minute; no
+                 browser (see the DAG's own doc).
 
 Each run starts headless Chrome, logs in to the Beatrice HMI, reads the MW
 value from the one-line diagram and writes one row to `mw_updates` under the
 spine id of the 5-minute interval it was read in (about 5 rows per id).
 
-Garden City is NOT here: its HMI is only reachable over the site VPN, so it
+The Garden City SITE load is NOT here: its HMI is only reachable over the site VPN, so it
 runs as a long-lived process on the VPN device (`python -m
 spp.scada.garden_city`, see README → SCADA readings).
 
@@ -153,3 +156,52 @@ def scada_sherburne_site():
 
 
 scada_sherburne_site()
+
+
+GARDEN_CITY_LOAD_DOC = """Garden City city load and its limits (GC_CITY_LOAD,
+GC_CITY_LOAD_LIMIT, GC_CITY_LOAD_LIMIT_BUFFER) from KMEA Glance, every 15
+minutes. Not the site load, which runs on the VPN device.
+
+Each run is one cycle of spp/scada/garden_city_load.py, as in
+scada_sherburne: log in once (GC_CITY_USER, GC_CITY_PWD), then read the three
+values (MW) once a minute, 15 times, from the JSON service of the Glance
+display. No browser. Each reading is written to `mw_updates` as soon as it is
+taken. If Glance logs out during the run, or three readings in a row fail,
+the task logs in again (up to 3 times) and carries on.
+
+The task takes about 14 minutes and stops reading before the next run is due.
+Only one run is active at a time: when a run starts off the schedule (by
+hand, or late), the scheduled run that comes due waits and starts when that
+one ends.
+
+No retries: a retry would start late and overlap the next run. A run is red
+when the login fails, no reading was taken, or readings could not be written.
+"""
+
+
+@dag(
+    dag_id="scada_garden_city_load",
+    description="Garden City city load and limits (MW): one login, 15 readings, every 15 min",
+    schedule="*/15 * * * *",
+    start_date=pendulum.datetime(2026, 1, 1, tz=CENTRAL),
+    catchup=False,
+    max_active_runs=1,
+    default_args={
+        "owner": "data-eng",
+        "retries": 0,
+        "execution_timeout": pendulum.duration(minutes=16),
+    },
+    tags=["scada", "mw", "kmea"],
+    doc_md=GARDEN_CITY_LOAD_DOC,
+)
+def scada_garden_city_load():
+    @task(task_id="scrape_cycle")
+    def scrape_cycle():
+        from spp.scada.garden_city_load import run_scheduled_cycle
+
+        return run_scheduled_cycle()
+
+    scrape_cycle()
+
+
+scada_garden_city_load()

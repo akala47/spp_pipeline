@@ -321,10 +321,11 @@ Edit `.env`. Set at minimum:
 | `BEATRICE_USER`, `BEATRICE_PWD`, `BEATRICE_LOGIN_URL`, `BEATRICE_SVG_URL` | The Beatrice HMI values |
 | `SC_LOGIN_LINK`, `SC_USER`, `SC_PWD` | The Sherburne login page, email and password |
 | `VOLTUS_API_KEY` (optional `VOLTUS_SITE_ID`, `VOLTUS_METER_ID`) | The Voltus API key for the Sherburne site load |
+| `GC_CITY_USER`, `GC_CITY_PWD` | The KMEA Glance login for the Garden City city load |
 | `SCADA_CHROME_BINARY` | `/usr/bin/chromium` |
 | `SCADA_CHROMEDRIVER` | `/usr/bin/chromedriver` |
 
-Do not set the `GC_*` values on the VPS. Do not put spaces around `=` in
+Do not set the other `GC_*` values on the VPS (only `GC_CITY_*`). Do not put spaces around `=` in
 `.env`. If a value contains `&`, `?`, `$`, `#` or a space, put it in single
 quotes (for example `SPP_DSN='postgresql://…?sslmode=require&…'`). Without
 quotes, `. ./.env` in step 8 cuts the value at the `&`.
@@ -444,7 +445,7 @@ cd ~/spp_data_pipeline
 astro dev run variables set spp_rt_lmp_groups nppd,kmea
 astro dev run variables set spp_da_lmp_groups nppd,kmea
 
-for d in spp_rt_lmp spp_rt_mcp spp_day_ahead spp_gap_sweeper scada_beatrice scada_sherburne scada_sherburne_site; do
+for d in spp_rt_lmp spp_rt_mcp spp_day_ahead spp_gap_sweeper scada_beatrice scada_sherburne scada_sherburne_site scada_garden_city_load; do
     astro dev run dags unpause "$d"
 done
 ```
