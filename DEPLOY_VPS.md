@@ -320,7 +320,8 @@ Edit `.env`. Set at minimum:
 | `SPP_DSN` | `postgresql://spp:<password>@host.docker.internal:5432/spp` |
 | `BEATRICE_USER`, `BEATRICE_PWD`, `BEATRICE_LOGIN_URL`, `BEATRICE_SVG_URL` | The Beatrice HMI values |
 | `SC_LOGIN_LINK`, `SC_USER`, `SC_PWD` | The Sherburne login page, email and password |
-| `VOLTUS_API_KEY` (optional `VOLTUS_SITE_ID`, `VOLTUS_METER_ID`) | The Voltus API key for the Sherburne site load |
+| `VOLTUS_SHERBURNE_API_KEY`, `VOLTUS_SHERBURNE_SITE_ID`, `VOLTUS_SHERBURNE_METER_ID` | The Voltus values for the Sherburne site load. An `.env` with the older `VOLTUS_API_KEY`, `VOLTUS_SITE_ID` and `VOLTUS_METER_ID` still works. |
+| `VOLTUS_BEATRICE_API_KEY`, `VOLTUS_BEATRICE_SITE_ID`, `VOLTUS_BEATRICE_METER_ID` | The Voltus values for the Beatrice site load |
 | `GC_CITY_USER`, `GC_CITY_PWD` | The KMEA Glance login for the Garden City city load |
 | `SCADA_CHROME_BINARY` | `/usr/bin/chromium` |
 | `SCADA_CHROMEDRIVER` | `/usr/bin/chromedriver` |
@@ -445,7 +446,7 @@ cd ~/spp_data_pipeline
 astro dev run variables set spp_rt_lmp_groups nppd,kmea
 astro dev run variables set spp_da_lmp_groups nppd,kmea
 
-for d in spp_rt_lmp spp_rt_mcp spp_day_ahead spp_gap_sweeper scada_beatrice scada_sherburne scada_sherburne_site scada_garden_city_load; do
+for d in spp_rt_lmp spp_rt_mcp spp_day_ahead spp_gap_sweeper scada_beatrice scada_sherburne scada_sherburne_site scada_beatrice_site scada_garden_city_load; do
     astro dev run dags unpause "$d"
 done
 ```

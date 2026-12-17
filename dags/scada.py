@@ -5,6 +5,8 @@ scada_sherburne  Sherburne city load: one login every 15 minutes, then a
                  reading of "Demand now" each minute (see the DAG's own doc).
 scada_sherburne_site  Sherburne site load (ValueHash, Classic St) from the
                  Voltus API each minute; no browser (see the DAG's own doc).
+scada_beatrice_site  Beatrice site load from the Voltus API each minute; no
+                 browser (see the DAG's own doc).
 scada_garden_city_load  Garden City CITY load and limits from KMEA Glance: one
                  login every 15 minutes, then a reading each minute; no
                  browser (see the DAG's own doc).
@@ -116,7 +118,7 @@ SHERBURNE_SITE_DOC = """Sherburne site load (SHERBURNE_SITE): ValueHash, Classic
 Voltus site 8wn7n5g / meter d0zw, every minute.
 
 Each run is spp/scada/sherburne_site.py: one GET to the Voltus telemetry API
-(VOLTUS_API_KEY) for the last VOLTUS_LOOKBACK_MINUTES (default 60). Voltus
+(VOLTUS_SHERBURNE_API_KEY) for the last VOLTUS_LOOKBACK_MINUTES (default 60). Voltus
 reports kW in 30-second intervals; each Central-wall-clock minute becomes one
 `mw_updates` row, the mean of its intervals in MW (kW / 1000, 3 dp), with
 reading_timestamp at the start of the minute.
@@ -156,6 +158,47 @@ def scada_sherburne_site():
 
 
 scada_sherburne_site()
+
+
+BEATRICE_SITE_DOC = """Beatrice site load (BEATRICE_SITE) from the Voltus API, every
+minute. Not the city load (BEATRICE), which is scada_beatrice.
+
+Each run is spp/scada/beatrice_site.py. It works as scada_sherburne_site
+does, with its own API key, site and meter: VOLTUS_BEATRICE_API_KEY,
+VOLTUS_BEATRICE_SITE_ID and VOLTUS_BEATRICE_METER_ID. A run is red when one
+of these is not set, when the API fails, or when it returns nothing for the
+whole window.
+"""
+
+
+@dag(
+    dag_id="scada_beatrice_site",
+    description="Beatrice site load (Voltus kW -> MW), every minute",
+    schedule="* * * * *",
+    start_date=pendulum.datetime(2026, 1, 1, tz=CENTRAL),
+    catchup=False,
+    max_active_runs=1,
+    default_args={
+        "owner": "data-eng",
+        # The next run re-reads the last hour, so one quick retry is enough.
+        "retries": 1,
+        "retry_delay": pendulum.duration(seconds=10),
+        "execution_timeout": pendulum.duration(seconds=45),
+    },
+    tags=["scada", "mw", "voltus"],
+    doc_md=BEATRICE_SITE_DOC,
+)
+def scada_beatrice_site():
+    @task(task_id="pull")
+    def pull():
+        from spp.scada.beatrice_site import run_once
+
+        return run_once()
+
+    pull()
+
+
+scada_beatrice_site()
 
 
 GARDEN_CITY_LOAD_DOC = """Garden City city load and its limits (GC_CITY_LOAD,
