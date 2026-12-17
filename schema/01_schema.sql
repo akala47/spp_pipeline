@@ -228,9 +228,10 @@ INSERT INTO scada_locations (location, site, meter, description) VALUES
     ('GC_CITY_LOAD_LIMIT_BUFFER', 'Garden City', 'City limit with buffer', 'Garden City city load: limit with a buffer (KMEA Glance)'),
     ('SHERBURNE_CITY',      'Sherburne', NULL,   'Sherburne city load (Demand now)'),
     ('SHERBURNE_CITY_PEAK', 'Sherburne', 'Peak', 'Sherburne town peak load'),
-    ('SHERBURNE_SITE',      'Sherburne', 'd0zw', 'ValueHash Classic St site load (Voltus)');
+    ('SHERBURNE_SITE',      'Sherburne', 'd0zw', 'ValueHash Classic St site load (Voltus)'),
+    ('BEATRICE_SITE', 'Beatrice', NULL, 'Beatrice site load (Voltus)');
 
--- MW UPDATES — SCADA load readings (Beatrice, Garden City Jameson,
+-- MW UPDATES — SCADA load readings (Beatrice city and site, Garden City Jameson,
 -- Lewis, total and city, Sherburne city and site), about one per meter per minute. Written by spp/scada (not the SPP
 -- feed loader).
 --   timestamp_id       spine id of the 5-minute interval the reading falls in,
@@ -239,7 +240,8 @@ INSERT INTO scada_locations (location, site, meter, description) VALUES
 --                      'GC_LEWIS' | 'GC_TOTAL' | 'GC_CITY_LOAD' |
 --                      'GC_CITY_LOAD_LIMIT' | 'GC_CITY_LOAD_LIMIT_BUFFER' |
 --                      'SHERBURNE_CITY' |
---                      'SHERBURNE_CITY_PEAK' | 'SHERBURNE_SITE'
+--                      'SHERBURNE_CITY_PEAK' | 'SHERBURNE_SITE' |
+--                      'BEATRICE_SITE'
 --   reading_timestamp  Central wall-clock time the reading was taken
 --   mw_reading         MW, 3 decimals
 -- Partitioned monthly on timestamp_id like rt_lmp; the primary key makes a

@@ -498,6 +498,7 @@ it, so a scraper with a wrong code fails on its first write
 | `SHERBURNE_CITY` | Sherburne | City load ("Demand now"), from the standalone `spp/scada/sherburne_city.py` |
 | `SHERBURNE_CITY_PEAK` | Sherburne | Town monthly peak, from `spp/scada/sherburne_city.py` |
 | `SHERBURNE_SITE` | Sherburne | ValueHash Classic St site load (Voltus meter `d0zw`), from `spp/scada/sherburne_site.py` |
+| `BEATRICE_SITE` | Beatrice | Site load (not the city load), from Voltus, `spp/scada/beatrice_site.py` |
 
 To add a meter, add a row in `01_schema.sql` and a patch in `schema/patches/`
 for the databases that exist. A database built before 2026-11-06 needs
@@ -505,8 +506,9 @@ for the databases that exist. A database built before 2026-11-06 needs
 `schema/patches/2026-11-08_gc_total.sql`, then
 `schema/patches/2026-11-11_sherburne_city.sql`,
 `schema/patches/2026-11-16_sherburne_city_peak.sql`,
-`schema/patches/2026-12-06_sherburne_site.sql` and
-`schema/patches/2026-12-16_gc_city_load.sql` (all safe to run again).
+`schema/patches/2026-12-06_sherburne_site.sql`,
+`schema/patches/2026-12-16_gc_city_load.sql` and
+`schema/patches/2026-12-17_beatrice_site.sql` (all safe to run again).
 
 **Extract, transform, load.** The extract (scrape) code in
 `spp/scada/beatrice.py` is a copy of the old `beatrice_mw.py`: the same
@@ -564,7 +566,7 @@ python -m spp.scada.sherburne_city --cycle --reads 3  # three readings, written
 
 **Sherburne site load** (ValueHash, Classic St) runs on the VPS, in Airflow:
 DAG `scada_sherburne_site`, each minute. No browser: it calls the Voltus
-telemetry API (`VOLTUS_API_KEY`, site `8wn7n5g`, meter `d0zw`), which gives
+telemetry API (`VOLTUS_SHERBURNE_API_KEY`, site `8wn7n5g`, meter `d0zw`), which gives
 kW in 30-second intervals. Each minute becomes one `SHERBURNE_SITE` row: the
 mean of its intervals in MW, stamped at the start of the minute. Every run
 re-reads the last hour, so late data and missed runs fill in by themselves
@@ -573,6 +575,18 @@ re-reads the last hour, so late data and missed runs fill in by themselves
 ```bash
 python -m spp.scada.sherburne_site --dry-run   # print the last hour, per minute
 python -m spp.scada.sherburne_site             # write it to mw_updates
+```
+
+**Beatrice site load** (`BEATRICE_SITE`) runs on the VPS, in Airflow: DAG
+`scada_beatrice_site`, each minute. It is not the city load (`BEATRICE`)
+above. It works as the Sherburne site load does (both use
+`spp/scada/voltus.py`), with its own API key, site and meter:
+`VOLTUS_BEATRICE_API_KEY`, `VOLTUS_BEATRICE_SITE_ID` and
+`VOLTUS_BEATRICE_METER_ID`. All three are necessary.
+
+```bash
+python -m spp.scada.beatrice_site --dry-run    # print the last hour, per minute
+python -m spp.scada.beatrice_site              # write it to mw_updates
 ```
 
 **Garden City city load** (`GC_CITY_LOAD`) runs on the VPS, in Airflow: DAG
@@ -605,7 +619,9 @@ Each scraper stops before Chrome starts if a setting is missing. Beatrice
 needs `BEATRICE_USER`, `BEATRICE_PWD`, `BEATRICE_LOGIN_URL` and
 `BEATRICE_SVG_URL`. Garden City needs `GC_SVG_LINK`. Sherburne needs
 `SC_LOGIN_LINK`, `SC_USER` and `SC_PWD`; the Sherburne site load needs
-`VOLTUS_API_KEY`, and the Garden City city load needs `GC_CITY_USER` and
+`VOLTUS_SHERBURNE_API_KEY`, the Beatrice site load needs
+`VOLTUS_BEATRICE_API_KEY`, `VOLTUS_BEATRICE_SITE_ID` and
+`VOLTUS_BEATRICE_METER_ID`, and the Garden City city load needs `GC_CITY_USER` and
 `GC_CITY_PWD`. All need `SPP_DSN`, except with
 `--dry-run`.
 
@@ -674,6 +690,10 @@ If you run it again, it skips the readings that are already in the table. Add
 | `SCADA_LOG_FILE` | — | Garden City: also write the log to this rotating file |
 | `BEATRICE_USER`, `BEATRICE_PWD`, `BEATRICE_LOGIN_URL`, `BEATRICE_SVG_URL` | — | Beatrice HMI login and diagram page |
 | `BEATRICE_MW_CEIL` | — | Optional upper limit for a Beatrice value |
+| `VOLTUS_SHERBURNE_API_KEY`, `VOLTUS_SHERBURNE_SITE_ID`, `VOLTUS_SHERBURNE_METER_ID` | —, `8wn7n5g`, all meters | Voltus settings for the Sherburne site load. The older `VOLTUS_API_KEY`, `VOLTUS_SITE_ID` and `VOLTUS_METER_ID` are used when these are not set. |
+| `VOLTUS_BEATRICE_API_KEY`, `VOLTUS_BEATRICE_SITE_ID`, `VOLTUS_BEATRICE_METER_ID` | — | Voltus settings for the Beatrice site load (all required) |
+| `VOLTUS_LOOKBACK_MINUTES` | `60` | Voltus: minutes that each run reads again |
+| `VOLTUS_MW_CEIL` | `50` | Upper limit for a Voltus site load value |
 | `GC_SVG_LINK` | — | Garden City load SVG page (no login) |
 | `GC_MW_CEIL` | `10` | Upper limit for the Jameson and Lewis values |
 | `GC_TOTAL_MW_CEIL` | `20` | Upper limit for the Garden City total |
